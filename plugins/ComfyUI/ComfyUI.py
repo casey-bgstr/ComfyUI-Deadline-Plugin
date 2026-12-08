@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 from __future__ import absolute_import
 from Deadline.Plugins import DeadlinePlugin, PluginType
 from System.Diagnostics import ProcessPriorityClass
@@ -113,6 +114,16 @@ FIXED_VALUE_NODE_TYPES = {
 }
 
 FILE_OUTPUT_GROUPS = ("images", "gifs", "videos", "audio")
+
+# BGSTR sequence mode: VHS loaders whose skip/cap inputs are rewritten per task
+# so each Deadline task loads only its own chunk of the sequence.
+SEQUENCE_LOADERS = {
+    "VHS_LoadImagesPath": {"skip": "skip_first_images", "cap": "image_load_cap", "nth": "select_every_nth", "directory": "directory"},
+    "VHS_LoadVideoPath": {"skip": "skip_first_frames", "cap": "frame_load_cap", "nth": "select_every_nth"},
+    "VHS_LoadVideo": {"skip": "skip_first_frames", "cap": "frame_load_cap", "nth": "select_every_nth"},
+}
+SEQUENCE_TEMP_FOLDER = "_deadline/tmp"
+SEQUENCE_FRAME_PADDING = 5
 
 
 def approved_path(path, roots):
@@ -249,6 +260,14 @@ class ComfyUI(DeadlinePlugin):
         self.assigned_variation_indices = [0]
         self.prompts_executed = 0
         self.batch_mode = False
+
+        # Sequence chunk variables
+        self.sequence_mode = False
+        self.sequence_first_frame = 0
+        self.sequence_start = 0
+        self.sequence_end = 0
+        self.sequence_temp_relative = ""
+        self.sequence_prefixes = {}
         
         # Prompt tracking variables
         self.prompt_ids = []
@@ -462,7 +481,8 @@ class ComfyUI(DeadlinePlugin):
 
     def _setup_batch_processing(self):
         """Setup batch processing configuration"""
-        self.batch_mode = self.GetBooleanPluginInfoEntryWithDefault("BatchMode", False)
+        self._setup_sequence_chunk()
+        self.batch_mode = False if self.sequence_mode else self.GetBooleanPluginInfoEntryWithDefault("BatchMode", False)
         self.batch_count = int(self.GetPluginInfoEntryWithDefault("BatchCount", "1"))
         if self.batch_mode:
             self.chunk_size = int(self.GetJob().ChunkSize)
@@ -475,6 +495,113 @@ class ComfyUI(DeadlinePlugin):
             self.LogInfo("Batch mode disabled. Processing single task.")
         
         self.prompts_executed = 0
+
+    def _setup_sequence_chunk(self):
+        """Read this task's frame range. In sequence mode each task queues one prompt for its chunk."""
+        self.sequence_mode = self.GetBooleanPluginInfoEntryWithDefault("SequenceMode", False)
+        self.sequence_prefixes = {}
+        if not self.sequence_mode:
+            return
+        self.sequence_first_frame = int(self.GetPluginInfoEntryWithDefault("SequenceFirstFrame", "0") or 0)
+        self.sequence_start = int(self.GetStartFrame())
+        self.sequence_end = int(self.GetEndFrame())
+        if self.sequence_end < self.sequence_start or self.sequence_start < self.sequence_first_frame:
+            raise ComfyUIError(f"Invalid sequence chunk {self.sequence_start}-{self.sequence_end}.")
+        job_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(getattr(self.GetJob(), "JobId", "job")))
+        self.sequence_temp_relative = f"{SEQUENCE_TEMP_FOLDER}/{job_id}/task_{self.GetCurrentTaskId()}"
+        self.LogInfo(f"Sequence mode: this task renders frames {self.sequence_start}-{self.sequence_end}.")
+
+    def _sequence_output_root(self):
+        """Where ComfyUI history paths resolve once outputs are in the job output directory."""
+        if self.use_existing_comfyui and not self.custom_output_dir_specified:
+            return self.reuse_gui_output_root
+        return self.comfyui_output_dir
+
+    def _sequence_temp_roots(self):
+        roots = [self._sequence_output_root()]
+        if self.use_existing_comfyui and self.reuse_gui_output_root and self.reuse_gui_output_root not in roots:
+            roots.append(self.reuse_gui_output_root)
+        return [root for root in roots if root]
+
+    def _clear_sequence_temp(self):
+        for root in self._sequence_temp_roots():
+            temp_dir = approved_path(os.path.join(root, self.sequence_temp_relative), [root])
+            if os.path.isdir(temp_dir):
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def _apply_sequence_chunk(self, prompt):
+        """Point every VHS loader at this task's chunk and send saves to a per-task temp folder."""
+        offset = self.sequence_start - self.sequence_first_frame
+        count = self.sequence_end - self.sequence_start + 1
+        loaders = 0
+        for node_id, node in prompt.items():
+            if not isinstance(node, dict) or node.get("class_type") not in SEQUENCE_LOADERS:
+                continue
+            spec = SEQUENCE_LOADERS[node["class_type"]]
+            inputs = node.setdefault("inputs", {})
+            for key in ("skip", "cap", "nth"):
+                if isinstance(inputs.get(spec[key]), list):
+                    raise ComfyUIError(f"Sequence loader {node_id}: '{spec[key]}' is connected to another node and cannot be chunked.")
+            nth = max(1, int(inputs.get(spec["nth"], 1) or 1))
+            # VHS applies skip before select_every_nth, so skip in source frames.
+            inputs[spec["skip"]] = int(inputs.get(spec["skip"], 0) or 0) + offset * nth
+            inputs[spec["cap"]] = count
+            if "directory" in spec and isinstance(inputs.get(spec["directory"]), str):
+                inputs[spec["directory"]] = RepositoryUtils.CheckPathMapping(inputs[spec["directory"]])
+            loaders += 1
+            self.LogInfo(f"Sequence loader {node_id}: {spec['skip']}={inputs[spec['skip']]}, {spec['cap']}={count}")
+        if not loaders:
+            raise ComfyUIError("Sequence job has no VHS Load Images (Path) / Load Video node to chunk.")
+
+        self._clear_sequence_temp()
+        self.sequence_prefixes = {}
+        for node_id, node in prompt.items():
+            inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
+            prefix = inputs.get("filename_prefix")
+            if not isinstance(prefix, str):
+                continue
+            self.sequence_prefixes[str(node_id)] = prefix
+            name = os.path.basename(prefix.replace("\\", "/")) or "frame"
+            inputs["filename_prefix"] = f"{self.sequence_temp_relative}/{node_id}/{name}"
+
+    def _finalize_sequence_outputs(self, outputs):
+        """Move this task's saves from the temp folder to <prefix>_<frame>.<ext> in the output folder."""
+        root = self._sequence_output_root()
+        count = self.sequence_end - self.sequence_start + 1
+        moved = 0
+        for node_id, prefix in self.sequence_prefixes.items():
+            node_outputs = outputs.get(node_id, {})
+            if not isinstance(node_outputs, dict):
+                continue
+            prefix = prefix.replace("\\", "/")
+            dest_dir = approved_path(os.path.join(root, os.path.dirname(prefix)), [root])
+            base = os.path.basename(prefix) or "frame"
+            images = [item for item in node_outputs.get("images", []) if isinstance(item, dict) and item.get("type", "output") == "output"]
+            videos = [item for group in ("gifs", "videos") for item in node_outputs.get(group, [])
+                      if isinstance(item, dict) and item.get("type", "output") == "output"]
+            if images and len(images) != count:
+                raise ComfyUIError(
+                    f"Output node {node_id} saved {len(images)} image(s) for frames {self.sequence_start}-{self.sequence_end} "
+                    f"({count} expected). If the source is shorter than the submitted range, set frame_count on the submit node."
+                )
+            renames = []
+            for index, item in enumerate(images):
+                frame = str(self.sequence_start + index).zfill(SEQUENCE_FRAME_PADDING)
+                renames.append((item, f"{base}_{frame}"))
+            for item in videos:
+                first = str(self.sequence_start).zfill(SEQUENCE_FRAME_PADDING)
+                last = str(self.sequence_end).zfill(SEQUENCE_FRAME_PADDING)
+                renames.append((item, f"{base}_{first}-{last}"))
+            for item, stem in renames:
+                source = approved_path(os.path.join(root, str(item.get("subfolder", "")), str(item["filename"])), [root])
+                target = approved_path(os.path.join(dest_dir, stem + os.path.splitext(item["filename"])[1]), [root])
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                os.replace(source, target)
+                moved += 1
+            if renames:
+                self.LogInfo(f"Output node {node_id}: {len(renames)} file(s) written as {os.path.join(dest_dir, base)}_*")
+        self._clear_sequence_temp()
+        self.LogInfo(f"Sequence frames {self.sequence_start}-{self.sequence_end}: {moved} file(s) in place.")
 
     def _get_assigned_variation_indices(self):
         """Return Deadline frame numbers for the current task; frames are variation indices."""
@@ -1336,6 +1463,9 @@ class ComfyUI(DeadlinePlugin):
             roots.append(os.path.dirname(os.path.abspath(data_filename)))
         if self.temp_dir:
             roots.append(self.temp_dir)
+        if self.comfyui_output_dir:
+            # BGSTR: the submitter keeps the workflow JSON in <output>\_deadline.
+            roots.append(self.comfyui_output_dir)
         if not roots:
             raise ComfyUIError("Deadline did not provide a job auxiliary directory.")
         if os.path.isabs(mapped):
@@ -1619,6 +1749,9 @@ class ComfyUI(DeadlinePlugin):
 
             for variation_index in self.assigned_variation_indices:
                 prompt_workflow, metadata, workflow_metadata = self._prepare_variation_prompt(workflow_data, variation_index)
+                if self.sequence_mode:
+                    self._apply_sequence_chunk(prompt_workflow)
+                    metadata["frames"] = f"{self.sequence_start}-{self.sequence_end}"
                 prompt_workflow, expected_outputs = self._preflight_worker_payload(
                     prompt_workflow, workflow_metadata
                 )
@@ -2071,6 +2204,8 @@ class ComfyUI(DeadlinePlugin):
         
         # Log output information
         self._log_output_information(outputs)
+        if self.sequence_mode:
+            self._finalize_sequence_outputs(outputs)
         
         # Check if all prompts completed
         if self.prompts_executed >= self.chunk_size:

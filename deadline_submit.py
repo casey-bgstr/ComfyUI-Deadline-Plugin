@@ -45,6 +45,17 @@ ABSOLUTE_FILE_LOADER_FIELDS = {
     "VHS_LoadImagePath": ("image",),
     "VHS_LoadAudio": ("audio_file",),
 }
+# BGSTR: VideoHelperSuite loaders that can be split into frame chunks.
+# Each Deadline task rewrites skip/cap so the loader reads only its chunk.
+SEQUENCE_LOADERS = {
+    "VHS_LoadImagesPath": {"skip": "skip_first_images", "cap": "image_load_cap", "nth": "select_every_nth", "directory": "directory"},
+    "VHS_LoadVideoPath": {"skip": "skip_first_frames", "cap": "frame_load_cap", "nth": "select_every_nth", "video": "video"},
+    "VHS_LoadVideo": {"skip": "skip_first_frames", "cap": "frame_load_cap", "nth": "select_every_nth", "video": "video"},
+}
+# Fallback for comfy.k_diffusion.utils.FolderOfImages.IMG_EXTENSIONS, which VHS uses.
+VHS_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".ppm", ".bmp", ".pgm", ".tif", ".tiff", ".webp"}
+WORKFLOW_COPY_FOLDER = "_deadline"
+
 MEDIA_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".exr",
     ".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v",
@@ -123,9 +134,9 @@ class NodeDefaults:
     POOL = "none"
     GROUP = "none"
     BATCH_COUNT = 1
-    CHUNK_SIZE = 1
+    CHUNK_SIZE = 10
     MAX_BATCH_COUNT = 10000
-    MAX_CHUNK_SIZE = 256
+    MAX_CHUNK_SIZE = 100000
     MAX_PRIORITY = 100
 
 
@@ -424,6 +435,130 @@ class InputAssetStager:
             json.dump(manifest, handle, indent=2)
 
 
+def _image_extensions() -> set:
+    try:
+        from comfy.k_diffusion.utils import FolderOfImages
+        return {extension.lower() for extension in FolderOfImages.IMG_EXTENSIONS}
+    except Exception:
+        return set(VHS_IMAGE_EXTENSIONS)
+
+
+class SequencePlanner:
+    """Work out the frame range of the workflow's VHS sequence loader(s) at submit time.
+
+    Frame numbers are output numbers: output frame = first_frame + index of the
+    image the loader returns (after the node's own skip / every-nth / cap).
+    """
+
+    def __init__(self, input_directory: str):
+        self.input_directory = input_directory
+        self.farm_settings = None
+
+    def plan(self, prompt: Dict[str, Any], frame_count: int = 0, first_frame: int = -1) -> Optional[Dict[str, Any]]:
+        loaders = [
+            (str(node_id), node) for node_id, node in prompt.items()
+            if isinstance(node, dict) and node.get("class_type") in SEQUENCE_LOADERS
+        ]
+        if not loaders:
+            return None
+
+        counts = []
+        auto_first = None
+        for node_id, node in loaders:
+            class_type = node["class_type"]
+            spec = SEQUENCE_LOADERS[class_type]
+            inputs = node.setdefault("inputs", {})
+            for key in ("skip", "cap", "nth", "directory", "video"):
+                if key in spec and isinstance(inputs.get(spec[key]), list):
+                    raise ValueError(
+                        f"Sequence loader {node_id} ({class_type}): '{spec[key]}' must be typed into the node, "
+                        "not connected from another node, so each Deadline task can set its own chunk."
+                    )
+            skip = int(inputs.get(spec["skip"], 0) or 0)
+            cap = int(inputs.get(spec["cap"], 0) or 0)
+            nth = max(1, int(inputs.get(spec["nth"], 1) or 1))
+
+            if "directory" in spec:
+                raw, first_number = self._scan_image_directory(node_id, inputs, spec["directory"], skip)
+                if auto_first is None and first_number is not None:
+                    auto_first = first_number
+            else:
+                raw = None if frame_count > 0 else self._count_video_frames(node_id, inputs, spec["video"])
+
+            if frame_count > 0:
+                counts.append(int(frame_count))
+                continue
+            available = max(0, raw - skip)
+            count = (available + nth - 1) // nth
+            if cap > 0:
+                count = min(count, cap)
+            counts.append(count)
+            print(f"Deadline Submission: Loader {node_id} ({class_type}) returns {count} frame(s).")
+
+        count = min(counts)
+        if count <= 0:
+            raise ValueError("The sequence loader returns no frames. Check its path and skip/cap settings.")
+        if len(set(counts)) > 1:
+            print(f"Deadline Submission: Warning - loaders return different frame counts {counts}; rendering {count}.")
+
+        first = int(first_frame) if int(first_frame) >= 0 else (auto_first if auto_first is not None else 0)
+        return {"first": first, "last": first + count - 1, "count": count, "loaders": [node_id for node_id, _ in loaders]}
+
+    def _scan_image_directory(self, node_id: str, inputs: Dict[str, Any], key: str, skip: int) -> Tuple[int, Optional[int]]:
+        directory = str(inputs.get(key, "") or "").strip().strip('"')
+        if not directory or not os.path.isabs(directory):
+            raise ValueError(f"Sequence loader {node_id}: '{key}' must be a full path to the image folder.")
+        if self.farm_settings is None:
+            self.farm_settings = DeadlineCommandHelper.get_farm_settings()
+        roots = self.farm_settings["input_roots"] + self.farm_settings["output_roots"]
+        try:
+            directory = _approved_path(_farm_path(directory, self.farm_settings), roots).rstrip("\\/")
+        except ValueError:
+            raise ValueError(
+                f"Sequence loader {node_id}: image folder '{directory}' is outside the Allowed Storage Locations "
+                "set in Deadline's ComfyUI plugin configuration."
+            )
+        if not os.path.isdir(directory):
+            raise ValueError(f"Sequence loader {node_id}: image folder not found: {directory}")
+        # Workers read the folder in place, through the farm (UNC) spelling.
+        inputs[key] = directory
+
+        # Same listing rule as VHS get_sorted_dir_files_from_directory: plain sorted names, files only.
+        extensions = _image_extensions()
+        files = [
+            name for name in sorted(os.listdir(directory))
+            if os.path.isfile(os.path.join(directory, name)) and os.path.splitext(name)[1].lower() in extensions
+        ]
+        first_number = None
+        if skip < len(files):
+            match = re.search(r"(\d+)(?=\.[^.]+$)", files[skip])
+            if match:
+                first_number = int(match.group(1))
+        return len(files), first_number
+
+    def _count_video_frames(self, node_id: str, inputs: Dict[str, Any], key: str) -> int:
+        video = str(inputs.get(key, "") or "").strip()
+        path = video if os.path.isabs(video) else os.path.join(self.input_directory, video)
+        total = 0
+        try:
+            import cv2
+            capture = cv2.VideoCapture(path)
+            try:
+                total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                fps = float(capture.get(cv2.CAP_PROP_FPS) or 0)
+            finally:
+                capture.release()
+            force_rate = inputs.get("force_rate", 0)
+            force_rate = float(force_rate) if isinstance(force_rate, (int, float)) else 0.0
+            if total > 0 and force_rate > 0 and fps > 0 and abs(force_rate - fps) > 0.001:
+                total = int(total * force_rate / fps)
+        except Exception as exc:
+            print(f"Deadline Submission: Could not read frame count of {path}: {exc}")
+        if total <= 0:
+            raise ValueError(f"Sequence loader {node_id}: could not count frames in '{video}'. Set frame_count on the submit node.")
+        return total
+
+
 class DeadlineJobSubmitter:
     def __init__(self, workflow_data: Dict[str, Any], job_config: Dict[str, Any]):
         self.workflow_data = workflow_data
@@ -444,13 +579,17 @@ class DeadlineJobSubmitter:
     def _create_submission_files(self, submission_dir: str) -> Tuple[str, str, List[str]]:
         job_info_file = os.path.join(submission_dir, "job_info.txt")
         plugin_info_file = os.path.join(submission_dir, "plugin_info.txt")
-        prompt_file = os.path.join(submission_dir, "prompt_to_execute.json")
-        standard_workflow_file = os.path.join(submission_dir, "workflow.json")
 
+        # BGSTR: the workflow JSON lives with the project, in <output>\_deadline,
+        # and every Worker loads it from there. No Deadline auxiliary files.
+        prompt_file, standard_workflow_file = self._workflow_copy_paths()
+        os.makedirs(os.path.dirname(prompt_file), exist_ok=True)
         with open(prompt_file, "w", encoding="utf-8") as handle:
             json.dump(self.workflow_data, handle, indent=2)
+        self.job_config["workflow_file"] = prompt_file
+        print(f"Deadline Submission: Workflow saved to {prompt_file}")
 
-        auxiliary_files = [prompt_file]
+        auxiliary_files = []
         if config_package := self.job_config.get("spool_package"):
             package_file = os.path.join(submission_dir, "spool_request.json")
             with open(package_file, "w", encoding="utf-8") as handle:
@@ -460,16 +599,28 @@ class DeadlineJobSubmitter:
         if standard_workflow:
             with open(standard_workflow_file, "w", encoding="utf-8") as handle:
                 json.dump(standard_workflow, handle, indent=2)
-            auxiliary_files.append(standard_workflow_file)
+            self.job_config["standard_workflow_file"] = standard_workflow_file
 
         self._write_job_info(job_info_file)
         self._write_plugin_info(plugin_info_file)
         return job_info_file, plugin_info_file, auxiliary_files
 
+    def _workflow_copy_paths(self) -> Tuple[str, str]:
+        config = self.job_config
+        output_dir = os.path.abspath(config["output_directory"])
+        submission_id = str(config["submission_id"])
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", submission_id):
+            raise ValueError("Submission ID must contain only letters, digits, underscores, or hyphens.")
+        name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(config.get("job_name", ""))).strip("_") or "comfyui"
+        folder = _approved_path(os.path.join(output_dir, WORKFLOW_COPY_FOLDER), [output_dir])
+        base = os.path.join(folder, f"{name}_{submission_id}")
+        # _api.json is what the farm runs; _workflow.json can be dragged back into ComfyUI.
+        return base + "_api.json", base + "_workflow.json"
+
     def _write_job_info(self, path: str) -> None:
         config = self.job_config
-        batch_count = int(config["batch_count"])
-        chunk_size = max(1, int(config["chunk_size"]))
+        sequence = config.get("sequence")
+        chunk_size = max(1, int(config["chunk_size"])) if sequence else 1
         output_dir = os.path.abspath(config["output_directory"])
 
         for key in ("job_name", "comment", "department", "pool", "group", "output_directory"):
@@ -485,7 +636,10 @@ class DeadlineJobSubmitter:
             handle.write(f"Pool={'' if config['pool'] == 'none' else config['pool']}\n")
             handle.write(f"Group={'' if config['group'] == 'none' else config['group']}\n")
             handle.write(f"Priority={int(config['priority'])}\n")
-            handle.write(f"Frames=0-{batch_count - 1}\n")
+            if sequence:
+                handle.write(f"Frames={int(sequence['first'])}-{int(sequence['last'])}\n")
+            else:
+                handle.write("Frames=0\n")
             handle.write(f"ChunkSize={chunk_size}\n")
             handle.write(f"OutputDirectory0={output_dir}\n")
             if config.get("spool_package"):
@@ -501,15 +655,18 @@ class DeadlineJobSubmitter:
 
     def _write_plugin_info(self, path: str) -> None:
         config = self.job_config
+        sequence = config.get("sequence")
         entries = {
-            "SpoolRequestFile": "spool_request.json" if config.get("spool_package") else "",
-            "StandardWorkflowFile": "workflow.json" if config.get("standard_workflow") else "",
+            "ComfyWorkflowFile": config.get("workflow_file", ""),
+            "StandardWorkflowFile": config.get("standard_workflow_file", ""),
             "JobOutputDirectory": os.path.abspath(config["output_directory"]),
             "JobInputDirectory": os.path.abspath(config["input_directory"]),
             "InputManifestFile": os.path.abspath(config["input_manifest"]),
             "SubmissionId": config["submission_id"],
-            "BatchCount": str(int(config["batch_count"])),
-            "BatchMode": "True",
+            "BatchCount": "1",
+            "BatchMode": "False",
+            "SequenceMode": str(bool(sequence)),
+            "SequenceFirstFrame": str(int(sequence["first"])) if sequence else "",
             "DefaultCudaDeviceZero": "True",
             "SeedMode": "fixed",
             "WorkerMode": "False",
@@ -596,17 +753,12 @@ class DeadlineSubmitNode:
                     "placeholder": "Full farm-visible output path",
                     "tooltip": "Enter a full output path, e.g. X:\\outputs\\shot010. It must be inside the admin's Allowed Storage Locations in Deadline.",
                 }),
-                "batch_count": ("INT", {
-                    "default": NodeDefaults.BATCH_COUNT,
-                    "min": 1,
-                    "max": NodeDefaults.MAX_BATCH_COUNT,
-                    "step": 1,
-                }),
                 "chunk_size": ("INT", {
                     "default": NodeDefaults.CHUNK_SIZE,
                     "min": 1,
                     "max": NodeDefaults.MAX_CHUNK_SIZE,
                     "step": 1,
+                    "tooltip": "Frames per Deadline task. Each machine loads and renders one chunk of the image sequence.",
                 }),
                 "priority": ("INT", {
                     "default": NodeDefaults.PRIORITY,
@@ -623,6 +775,8 @@ class DeadlineSubmitNode:
                 "machine_list": ("STRING", {"default": "", "tooltip": "Optional comma-separated Deadline Worker allowlist."}),
                 "disable_dynamic_vram": ("BOOLEAN", {"default": False}),
                 "reserve_vram": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 64.0, "step": 0.5, "tooltip": "GB reserved for activations and other GPU users."}),
+                "frame_count": ("INT", {"default": 0, "min": 0, "max": 1000000, "tooltip": "Frames to render. 0 = count them from the VHS loader."}),
+                "first_frame": ("INT", {"default": -1, "min": -1, "max": 10000000, "tooltip": "Number of the first output frame. -1 = use the source image numbering (0 for video)."}),
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -663,7 +817,6 @@ class DeadlineSubmitNode:
     def submit_to_deadline(
         self,
         output_directory,
-        batch_count,
         chunk_size,
         priority,
         pool,
@@ -674,17 +827,18 @@ class DeadlineSubmitNode:
         machine_list="",
         disable_dynamic_vram=False,
         reserve_vram=0.0,
+        frame_count=0,
+        first_frame=-1,
         prompt=None,
         extra_pnginfo=None,
         **_legacy_inputs,
     ):
         try:
             output_directory = self._prepare_output_directory(output_directory)
-            batch_count = max(1, int(batch_count))
-            chunk_size = max(1, min(int(chunk_size), batch_count))
+            chunk_size = max(1, int(chunk_size))
             spool_package = copy.deepcopy((extra_pnginfo or {}).get("spoolSubmission"))
-            if spool_package and (batch_count != 1 or chunk_size != 1):
-                raise ValueError("Spool jobs require one assigned take per job")
+            if spool_package:
+                raise ValueError("Spool submissions are not supported by this build of the Deadline plugin.")
             submission_id = spool_package["submissionId"] if spool_package else uuid.uuid4().hex[:12]
 
             if prompt is None:
@@ -696,6 +850,12 @@ class DeadlineSubmitNode:
             self._rewrite_prompt_asset_references(worker_prompt, assets)
             standard_workflow = self._extract_standard_workflow(extra_pnginfo)
             self._rewrite_standard_workflow_assets(standard_workflow, assets)
+            sequence = SequencePlanner(input_dir).plan(worker_prompt, int(frame_count or 0), int(first_frame if first_frame is not None else -1))
+            if sequence:
+                print(f"Deadline Submission: Sequence frames {sequence['first']}-{sequence['last']} "
+                      f"({sequence['count']}) in chunks of {chunk_size}.")
+            else:
+                print("Deadline Submission: No VHS sequence loader found; submitting a single-task job.")
 
             if spool_package:
                 spool_package["stagedPrompt"] = copy.deepcopy(worker_prompt)
@@ -719,7 +879,7 @@ class DeadlineSubmitNode:
                 "priority": int(priority),
                 "pool": pool,
                 "group": group,
-                "batch_count": batch_count,
+                "sequence": sequence,
                 "chunk_size": chunk_size,
                 "output_directory": output_directory,
                 "input_directory": input_dir,
@@ -740,7 +900,7 @@ class DeadlineSubmitNode:
             if spool_package:
                 _approved_path(os.path.join(package_dir, "ack.json"), [output_directory])
                 atomic_json(os.path.join(package_dir, "ack.json"), {"schemaVersion": 2, "submissionId": submission_id, "attemptId": spool_package["attemptId"], "fingerprint": spool_package["fingerprint"], "jobId": result})
-            print(f"Deadline Submission: Submitted job {result} with {batch_count} variation(s), chunk size {chunk_size}, {len(assets)} staged asset(s).")
+            print(f"Deadline Submission: Submitted job {result}, chunk size {chunk_size}, {len(assets)} staged asset(s).")
             return (result,)
         except Exception as exc:
             raise

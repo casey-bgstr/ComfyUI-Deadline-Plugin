@@ -37,7 +37,7 @@ def load_script(name, directory="maintenance"):
 
 class SubmissionSecurityTests(unittest.TestCase):
     def job_config(self, root):
-        return dict(batch_count=1, chunk_size=1, priority=50, pool="none", group="none", job_name="Render",
+        return dict(chunk_size=1, priority=50, pool="none", group="none", job_name="Render",
                     output_directory=str(root / "output"), input_directory=str(root / "input"),
                     input_manifest=str(root / "manifest.json"), submission_id="test")
 
@@ -176,7 +176,7 @@ class SubmissionSecurityTests(unittest.TestCase):
             with patch.dict(sys.modules, {"folder_paths": folders}), \
                     patch.object(DeadlineCommandHelper, "get_farm_settings", return_value=settings), \
                     patch.object(DeadlineJobSubmitter, "submit_job", submit):
-                result = DeadlineSubmitNode().submit_to_deadline(str(output), 1, 1, 50, "none", "none", "Render", prompt=prompt)
+                result = DeadlineSubmitNode().submit_to_deadline(str(output), 1, 50, "none", "none", "Render", prompt=prompt)
             self.assertEqual(result, ("test-job-id",))
             staged = Path(captured[0]["input_directory"])
             self.assertEqual(staged.parent, output / ".deadline-inputs")
@@ -244,7 +244,7 @@ class FarmSettingsTests(unittest.TestCase):
                 patch.object(deadline_submit.os, "makedirs") as mkdir, \
                 patch.object(InputAssetStager, "stage_referenced_assets", return_value=(r"\\FILESERVER\comfy\outputs\shot\.deadline-inputs\test", r"\\FILESERVER\comfy\outputs\manifest.json", [])), \
                 patch.object(DeadlineJobSubmitter, "submit_job", submit):
-            result = DeadlineSubmitNode().submit_to_deadline(r"X:\outputs\shot", 1, 1, 50, "none", "none", "Render",
+            result = DeadlineSubmitNode().submit_to_deadline(r"X:\outputs\shot", 1, 50, "none", "none", "Render",
                                                            prompt={"1": {"class_type": "SaveImage", "inputs": {}}})
         self.assertEqual(result, ("unc-test-job",))
         self.assertEqual(captured[0]["output_directory"], r"\\FILESERVER\comfy\outputs\shot")
@@ -312,7 +312,7 @@ class FarmSettingsTests(unittest.TestCase):
                     patch.object(DeadlineJobSubmitter, "submit_job") as submit, \
                     patch.object(deadline_submit.os, "makedirs") as mkdir:
                 with self.assertRaisesRegex(ValueError, "approved storage"):
-                    DeadlineSubmitNode().submit_to_deadline(str(root / "denied"), 1, 1, 50, "none", "none", "Render", prompt={})
+                    DeadlineSubmitNode().submit_to_deadline(str(root / "denied"), 1, 50, "none", "none", "Render", prompt={})
                 stage.assert_not_called()
                 submit.assert_not_called()
                 mkdir.assert_not_called()
